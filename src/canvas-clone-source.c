@@ -39,6 +39,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #define V_TARGET_SOURCE "source"
 #define V_RENDER_OUTPUT "output"
 #define V_RENDER_LIVE "live"
+#define V_RENDER_DIRECT "direct"
 #define V_AUDIO_OFF "off"
 #define V_AUDIO_TARGET "target"
 #define V_AUDIO_SOURCE "source"
@@ -52,10 +53,13 @@ enum target_type {
 };
 
 enum render_mode {
-	/* Copy of the canvas output texture, one frame behind at most */
+	/* Copy of the canvas output texture, one frame behind */
 	RENDER_OUTPUT,
 	/* Re-render the canvas program source in place, no added latency */
 	RENDER_LIVE,
+	/* Draw the canvas output texture itself, falling back to the copy
+	 * while the clone sits inside the canvas it clones */
+	RENDER_DIRECT,
 };
 
 enum audio_mode {
@@ -82,47 +86,58 @@ struct canvas_clone {
 	obs_weak_canvas_t *canvas_ref;
 	obs_weak_source_t *source_ref;
 	obs_weak_source_t *audio_ref;
+	uint64_t canvas_retry;
+	uint64_t source_retry;
+	uint64_t audio_retry;
+
+	/* The source target while it is registered as our active child. Written
+	 * on the graphics thread only; child_mutex is a leaf lock so libobs can
+	 * enumerate it from any thread, whatever locks that thread holds. */
+	pthread_mutex_t child_mutex;
+	obs_weak_source_t *child_ref;
 
 	/* Graphics thread only */
-	gs_texrender_t *texrender[2];
+	gs_texrender_t *texrender;
 	enum gs_color_format texrender_format;
-	size_t front;
+	enum gs_color_space space;
 	bool have_frame;
+	bool direct;
 	bool rendering;
-	bool querying_space;
-	enum gs_color_space frame_space;
-	uint32_t frame_cx;
-	uint32_t frame_cy;
 
 	/* Written on the graphics thread, read from anywhere */
 	volatile long cx;
 	volatile long cy;
+	volatile bool audio_loop;
 };
 
 /* ------------------------------------------------------------------------- */
 /* Target resolution                                                         */
 
+/* Limits lookups of a target that does not exist (yet) to one per second. */
+static inline bool retry_due(uint64_t *next)
+{
+	const uint64_t now = os_gettime_ns();
+
+	if (now < *next)
+		return false;
+
+	*next = now + 1000000000ULL;
+	return true;
+}
+
 /* Returns a new reference, or NULL. Must be called with the mutex held. */
 static obs_canvas_t *acquire_canvas(struct canvas_clone *clone)
 {
-	obs_canvas_t *canvas = NULL;
+	obs_canvas_t *canvas = obs_weak_canvas_get_canvas(clone->canvas_ref);
 
-	if (clone->canvas_ref) {
-		canvas = obs_weak_canvas_get_canvas(clone->canvas_ref);
-		if (canvas && obs_canvas_removed(canvas)) {
-			obs_canvas_release(canvas);
-			canvas = NULL;
-		}
-		if (!canvas) {
-			obs_weak_canvas_release(clone->canvas_ref);
-			clone->canvas_ref = NULL;
-		}
-	}
-
-	if (canvas)
+	if (canvas && !obs_canvas_removed(canvas))
 		return canvas;
 
-	if (!clone->canvas_id || !*clone->canvas_id)
+	obs_canvas_release(canvas);
+	obs_weak_canvas_release(clone->canvas_ref);
+	clone->canvas_ref = NULL;
+
+	if (!clone->canvas_id || !*clone->canvas_id || !retry_due(&clone->canvas_retry))
 		return NULL;
 
 	if (strcmp(clone->canvas_id, MAIN_CANVAS_ID) == 0) {
@@ -149,22 +164,17 @@ static obs_canvas_t *acquire_canvas(struct canvas_clone *clone)
 }
 
 /* Returns a new reference, or NULL. Must be called with the mutex held. */
-static obs_source_t *acquire_source(const char *uuid, obs_weak_source_t **ref)
+static obs_source_t *acquire_source(const char *uuid, obs_weak_source_t **ref, uint64_t *retry)
 {
-	obs_source_t *source = NULL;
-
-	if (*ref) {
-		source = obs_weak_source_get_source(*ref);
-		if (!source) {
-			obs_weak_source_release(*ref);
-			*ref = NULL;
-		}
-	}
+	obs_source_t *source = obs_weak_source_get_source(*ref);
 
 	if (source)
 		return source;
 
-	if (!uuid || !*uuid)
+	obs_weak_source_release(*ref);
+	*ref = NULL;
+
+	if (!uuid || !*uuid || !retry_due(retry))
 		return NULL;
 
 	source = obs_get_source_by_uuid(uuid);
@@ -174,44 +184,119 @@ static obs_source_t *acquire_source(const char *uuid, obs_weak_source_t **ref)
 	return source;
 }
 
-/* Returns a new reference to the source that produces the target's picture:
- * channel 0 of the canvas (the program transition, so scene switches and
- * transitions are included) or the picked source. */
-static obs_source_t *acquire_program_source(struct canvas_clone *clone)
+/* Returns a new reference to the source whose audio mix is mirrored: the
+ * picked source, or channel 0 of the canvas (the program transition, so scene
+ * switches and transitions are included). */
+static obs_source_t *acquire_audio_target(struct canvas_clone *clone)
 {
+	obs_canvas_t *canvas = NULL;
 	obs_source_t *source = NULL;
 
-	if (clone->target_type == TARGET_CANVAS) {
-		obs_canvas_t *canvas = acquire_canvas(clone);
-		if (canvas) {
-			source = obs_canvas_get_channel(canvas, 0);
-			obs_canvas_release(canvas);
-		}
-	} else {
-		source = acquire_source(clone->source_id, &clone->source_ref);
+	pthread_mutex_lock(&clone->mutex);
+	if (clone->audio_mode == AUDIO_SOURCE)
+		source = acquire_source(clone->audio_id, &clone->audio_ref, &clone->audio_retry);
+	else if (clone->audio_mode == AUDIO_TARGET && clone->target_type == TARGET_SOURCE)
+		source = acquire_source(clone->source_id, &clone->source_ref, &clone->source_retry);
+	else if (clone->audio_mode == AUDIO_TARGET)
+		canvas = acquire_canvas(clone);
+	pthread_mutex_unlock(&clone->mutex);
+
+	if (canvas) {
+		source = obs_canvas_get_channel(canvas, 0);
+		obs_canvas_release(canvas);
 	}
 
 	return source;
 }
 
+struct find_ctx {
+	obs_source_t *self;
+	bool found;
+};
+
+static void find_self(obs_source_t *parent, obs_source_t *child, void *param)
+{
+	struct find_ctx *ctx = param;
+
+	UNUSED_PARAMETER(parent);
+
+	if (child == ctx->self)
+		ctx->found = true;
+}
+
+/* Whether this clone is live somewhere inside root's source tree. */
+static bool in_tree(struct canvas_clone *clone, obs_source_t *root)
+{
+	struct find_ctx ctx = {clone->self, root == clone->self};
+
+	if (root && !ctx.found)
+		obs_source_enum_active_tree(root, find_self, &ctx);
+
+	return ctx.found;
+}
+
+/* Registers the source target as our active child, which is what makes libobs
+ * show, activate and audio-render it for as long as the clone itself is live.
+ * libobs refuses a child that already contains this clone, and from then on
+ * refuses to add the clone to a scene inside the child, so no loop can form. */
+static void set_child(struct canvas_clone *clone, obs_source_t *source)
+{
+	obs_source_t *old = obs_weak_source_get_source(clone->child_ref);
+	obs_weak_source_t *old_ref = clone->child_ref;
+
+	if (source != old || (old_ref && !old)) {
+		if (old)
+			obs_source_remove_active_child(clone->self, old);
+		if (source && !obs_source_add_active_child(clone->self, source))
+			source = NULL;
+
+		pthread_mutex_lock(&clone->child_mutex);
+		clone->child_ref = source ? obs_source_get_weak_source(source) : NULL;
+		pthread_mutex_unlock(&clone->child_mutex);
+
+		obs_weak_source_release(old_ref);
+	}
+
+	obs_source_release(old);
+}
+
+static void canvas_clone_enum_active_sources(void *data, obs_source_enum_proc_t enum_callback, void *param)
+{
+	struct canvas_clone *clone = data;
+
+	pthread_mutex_lock(&clone->child_mutex);
+	obs_source_t *child = obs_weak_source_get_source(clone->child_ref);
+	pthread_mutex_unlock(&clone->child_mutex);
+
+	if (child)
+		enum_callback(clone->self, child, param);
+
+	obs_source_release(child);
+}
+
 /* ------------------------------------------------------------------------- */
 /* Rendering                                                                 */
 
+/* Mirrors how libobs picks the render space of a canvas. */
 static inline enum gs_color_space canvas_color_space(obs_canvas_t *canvas, uint32_t *cx, uint32_t *cy)
 {
 	struct obs_video_info ovi;
 
-	if (!obs_canvas_get_video_info(canvas, &ovi)) {
-		*cx = 0;
-		*cy = 0;
+	if (!obs_canvas_get_video_info(canvas, &ovi))
 		return GS_CS_SRGB;
-	}
 
 	*cx = ovi.base_width;
 	*cy = ovi.base_height;
 
-	return (ovi.colorspace == VIDEO_CS_2100_PQ || ovi.colorspace == VIDEO_CS_2100_HLG) ? GS_CS_709_EXTENDED
-											   : GS_CS_SRGB;
+	if (ovi.colorspace == VIDEO_CS_2100_PQ || ovi.colorspace == VIDEO_CS_2100_HLG)
+		return GS_CS_709_EXTENDED;
+
+	const enum video_format format = ovi.output_format;
+
+	return (format == VIDEO_FORMAT_I010 || format == VIDEO_FORMAT_P010 || format == VIDEO_FORMAT_P216 ||
+		format == VIDEO_FORMAT_P416)
+		       ? GS_CS_SRGB_16F
+		       : GS_CS_SRGB;
 }
 
 static inline enum gs_color_space source_color_space(obs_source_t *source)
@@ -221,135 +306,70 @@ static inline enum gs_color_space source_color_space(obs_source_t *source)
 	return obs_source_get_color_space(source, OBS_COUNTOF(preferred), preferred);
 }
 
-static inline enum gs_color_format format_for_space(enum gs_color_space space)
+static void free_texrender(struct canvas_clone *clone)
 {
-	return space == GS_CS_SRGB ? GS_RGBA : GS_RGBA16F;
-}
-
-static void free_texrenders(struct canvas_clone *clone)
-{
-	for (size_t i = 0; i < 2; i++) {
-		gs_texrender_destroy(clone->texrender[i]);
-		clone->texrender[i] = NULL;
-	}
-
+	gs_texrender_destroy(clone->texrender);
+	clone->texrender = NULL;
 	clone->have_frame = false;
 }
 
-/* Copies the target's picture into our own texture. Runs from video_tick,
- * where no canvas output texture is bound as a render target, which keeps a
- * clone that sits inside the canvas it is cloning both safe and useful: it
+/* Copies the canvas's finished picture into our own texture. Runs from
+ * video_tick, where no canvas texture is bound as a render target, which keeps
+ * a clone that sits inside the canvas it is cloning both safe and useful: it
  * shows the previous frame instead of sampling a bound texture. */
-static void capture_frame(struct canvas_clone *clone)
+static void capture_frame(struct canvas_clone *clone, obs_canvas_t *canvas, uint32_t cx, uint32_t cy)
 {
-	obs_canvas_t *canvas = NULL;
-	obs_source_t *source = NULL;
-	enum gs_color_space space = GS_CS_SRGB;
-	uint32_t cx = 0;
-	uint32_t cy = 0;
-
-	pthread_mutex_lock(&clone->mutex);
-	if (clone->target_type == TARGET_CANVAS) {
-		canvas = acquire_canvas(clone);
-		if (canvas)
-			space = canvas_color_space(canvas, &cx, &cy);
-	} else {
-		source = acquire_source(clone->source_id, &clone->source_ref);
-		if (source && source != clone->self) {
-			cx = obs_source_get_width(source);
-			cy = obs_source_get_height(source);
-			space = source_color_space(source);
-		} else if (source) {
-			obs_source_release(source);
-			source = NULL;
-		}
-	}
-	pthread_mutex_unlock(&clone->mutex);
-
-	os_atomic_set_long(&clone->cx, (long)cx);
-	os_atomic_set_long(&clone->cy, (long)cy);
-
-	if ((!canvas && !source) || !cx || !cy) {
-		clone->have_frame = false;
-		goto done;
-	}
-
-	const enum gs_color_format format = format_for_space(space);
+	const enum gs_color_format format = clone->space == GS_CS_SRGB ? GS_RGBA : GS_RGBA16F;
 
 	obs_enter_graphics();
 
 	if (clone->texrender_format != format)
-		free_texrenders(clone);
+		free_texrender(clone);
 
-	const size_t back = 1 - clone->front;
-
-	if (!clone->texrender[back]) {
-		clone->texrender[back] = gs_texrender_create(format, GS_ZS_NONE);
+	if (!clone->texrender) {
+		clone->texrender = gs_texrender_create(format, GS_ZS_NONE);
 		clone->texrender_format = format;
 	}
 
-	gs_texrender_reset(clone->texrender[back]);
+	gs_texrender_reset(clone->texrender);
 
-	if (gs_texrender_begin_with_color_space(clone->texrender[back], cx, cy, space)) {
+	clone->have_frame = gs_texrender_begin_with_color_space(clone->texrender, cx, cy, clone->space);
+	if (clone->have_frame) {
 		struct vec4 clear_color;
 
 		vec4_zero(&clear_color);
 		gs_clear(GS_CLEAR_COLOR, &clear_color, 0.0f, 0);
 		gs_ortho(0.0f, (float)cx, 0.0f, (float)cy, -100.0f, 100.0f);
 
-		gs_blend_state_push();
-		gs_blend_function_separate(GS_BLEND_ONE, GS_BLEND_INVSRCALPHA, GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
-
-		/* A source target may contain this very clone; drawing the
-		 * front buffer during re-entry is what makes that safe. */
-		clone->rendering = true;
-		if (canvas)
-			obs_render_canvas_texture(canvas);
-		else
-			obs_source_video_render(source);
-		clone->rendering = false;
-
-		gs_blend_state_pop();
-		gs_texrender_end(clone->texrender[back]);
-
-		clone->front = back;
-		clone->frame_space = space;
-		clone->frame_cx = cx;
-		clone->frame_cy = cy;
-		clone->have_frame = true;
+		obs_render_canvas_texture(canvas);
+		gs_texrender_end(clone->texrender);
 	}
 
 	obs_leave_graphics();
-
-done:
-	obs_canvas_release(canvas);
-	obs_source_release(source);
 }
 
+/* The captured frame is premultiplied, which is what scene blending expects,
+ * so it is drawn the same way libobs draws a canvas texture. */
 static void draw_captured_frame(struct canvas_clone *clone)
 {
-	gs_texture_t *texture = gs_texrender_get_texture(clone->texrender[clone->front]);
+	gs_texture_t *texture = gs_texrender_get_texture(clone->texrender);
 	if (!texture)
 		return;
 
-	/* Canvas output is premultiplied, so it is divided back out here and
-	 * composited by whatever blend mode the scene item uses. */
-	const enum gs_color_space current_space = gs_get_color_space();
-	const char *tech_name = "DrawAlphaDivide";
+	const char *tech_name = "Draw";
 	float multiplier = 1.0f;
 
-	switch (current_space) {
+	switch (gs_get_color_space()) {
 	case GS_CS_SRGB:
 	case GS_CS_SRGB_16F:
-		if (clone->frame_space == GS_CS_709_EXTENDED)
-			tech_name = "DrawAlphaDivideTonemap";
+		if (clone->space == GS_CS_709_EXTENDED)
+			tech_name = "DrawTonemap";
 		break;
 	case GS_CS_709_SCRGB:
 		tech_name = "DrawMultiply";
 		multiplier = obs_get_video_sdr_white_level() / 80.0f;
 		break;
 	case GS_CS_709_EXTENDED:
-		tech_name = "Draw";
 		break;
 	}
 
@@ -363,7 +383,7 @@ static void draw_captured_frame(struct canvas_clone *clone)
 	gs_enable_framebuffer_srgb(true);
 
 	while (gs_effect_loop(effect, tech_name))
-		gs_draw_sprite(texture, 0, clone->frame_cx, clone->frame_cy);
+		gs_draw_sprite(texture, 0, 0, 0);
 
 	gs_enable_framebuffer_srgb(previous);
 }
@@ -371,75 +391,102 @@ static void draw_captured_frame(struct canvas_clone *clone)
 static void canvas_clone_video_tick(void *data, float seconds)
 {
 	struct canvas_clone *clone = data;
+	obs_canvas_t *canvas = NULL;
+	obs_source_t *source = NULL;
+	enum gs_color_space space = GS_CS_SRGB;
+	uint32_t cx = 0;
+	uint32_t cy = 0;
 
 	UNUSED_PARAMETER(seconds);
 
 	pthread_mutex_lock(&clone->mutex);
 	const enum render_mode mode = clone->render_mode;
+	if (clone->target_type == TARGET_CANVAS)
+		canvas = acquire_canvas(clone);
+	else
+		source = acquire_source(clone->source_id, &clone->source_ref, &clone->source_retry);
 	pthread_mutex_unlock(&clone->mutex);
 
-	if (mode == RENDER_OUTPUT) {
-		capture_frame(clone);
-		return;
+	if (source && (source == clone->self || obs_source_removed(source))) {
+		obs_source_release(source);
+		source = NULL;
 	}
 
-	/* Live mode draws straight from the target, so only the reported size
-	 * needs refreshing here. */
-	uint32_t cx = 0;
-	uint32_t cy = 0;
+	set_child(clone, source);
 
-	pthread_mutex_lock(&clone->mutex);
-	if (clone->target_type == TARGET_CANVAS) {
-		obs_canvas_t *canvas = acquire_canvas(clone);
-		if (canvas) {
-			canvas_color_space(canvas, &cx, &cy);
-			obs_canvas_release(canvas);
-		}
-	} else {
-		obs_source_t *source = acquire_source(clone->source_id, &clone->source_ref);
-		if (source) {
-			if (source != clone->self) {
-				cx = obs_source_get_width(source);
-				cy = obs_source_get_height(source);
-			}
-			obs_source_release(source);
-		}
+	if (canvas) {
+		space = canvas_color_space(canvas, &cx, &cy);
+	} else if (source && clone->child_ref) {
+		cx = obs_source_get_width(source);
+		cy = obs_source_get_height(source);
+		space = source_color_space(source);
 	}
-	pthread_mutex_unlock(&clone->mutex);
 
-	if (clone->texrender[0] || clone->texrender[1]) {
+	obs_source_release(source);
+
+	clone->space = space;
+	os_atomic_set_long(&clone->cx, (long)cx);
+	os_atomic_set_long(&clone->cy, (long)cy);
+
+	/* Mirroring a mix this clone is itself part of would feed back. */
+	source = acquire_audio_target(clone);
+	os_atomic_set_bool(&clone->audio_loop, in_tree(clone, source));
+	obs_source_release(source);
+
+	/* Everything below only matters while the clone is on screen, so a
+	 * hidden clone costs no GPU work and holds no texture. */
+	const bool showing = canvas && cx && cy && obs_source_showing(clone->self);
+
+	/* Sampling the canvas texture directly is only possible while it is not
+	 * the render target, i.e. while this clone is not inside that canvas. */
+	clone->direct = false;
+	if (showing && mode == RENDER_DIRECT) {
+		source = obs_canvas_get_channel(canvas, 0);
+		clone->direct = !in_tree(clone, source);
+		obs_source_release(source);
+	}
+
+	if (showing && mode != RENDER_LIVE && !clone->direct) {
+		capture_frame(clone, canvas, cx, cy);
+	} else if (clone->texrender) {
 		obs_enter_graphics();
-		free_texrenders(clone);
+		free_texrender(clone);
 		obs_leave_graphics();
 	}
 
-	os_atomic_set_long(&clone->cx, (long)cx);
-	os_atomic_set_long(&clone->cy, (long)cy);
+	obs_canvas_release(canvas);
 }
 
 static void canvas_clone_video_render(void *data, gs_effect_t *effect)
 {
 	struct canvas_clone *clone = data;
+	obs_canvas_t *canvas = NULL;
+	obs_source_t *source = NULL;
 
 	UNUSED_PARAMETER(effect);
 
 	pthread_mutex_lock(&clone->mutex);
-	const enum render_mode mode = clone->render_mode;
-	obs_source_t *source = mode == RENDER_LIVE ? acquire_program_source(clone) : NULL;
+	const bool live = clone->target_type == TARGET_SOURCE || clone->render_mode == RENDER_LIVE;
+	if (clone->target_type == TARGET_CANVAS && (live || clone->direct))
+		canvas = acquire_canvas(clone);
 	pthread_mutex_unlock(&clone->mutex);
 
-	if (mode == RENDER_OUTPUT) {
-		if (clone->have_frame)
+	if (!live) {
+		if (canvas)
+			obs_render_canvas_texture(canvas);
+		else if (clone->have_frame)
 			draw_captured_frame(clone);
+		obs_canvas_release(canvas);
 		return;
 	}
 
-	if (!source)
-		return;
+	/* A source target is only drawn once it is registered as our child */
+	source = canvas ? obs_canvas_get_channel(canvas, 0) : obs_weak_source_get_source(clone->child_ref);
+	obs_canvas_release(canvas);
 
-	/* Nothing is buffered in live mode, so a clone placed inside the canvas
-	 * it clones has to stop here rather than recurse. */
-	if (source != clone->self && !clone->rendering) {
+	/* Nothing is buffered here, so a clone placed inside the canvas it
+	 * clones has to stop rather than recurse. */
+	if (source && source != clone->self && !clone->rendering) {
 		clone->rendering = true;
 		obs_source_video_render(source);
 		clone->rendering = false;
@@ -466,43 +513,14 @@ static enum gs_color_space canvas_clone_get_color_space(void *data, size_t count
 							const enum gs_color_space *preferred_spaces)
 {
 	struct canvas_clone *clone = data;
-	enum gs_color_space space = GS_CS_SRGB;
 
-	/* Composite targets ask their children for a color space, so a clone
-	 * that ends up inside its own target must not answer recursively. */
-	if (clone->querying_space)
-		return count ? preferred_spaces[0] : space;
-
-	clone->querying_space = true;
-
-	pthread_mutex_lock(&clone->mutex);
-	if (clone->target_type == TARGET_CANVAS) {
-		obs_canvas_t *canvas = acquire_canvas(clone);
-		if (canvas) {
-			uint32_t cx;
-			uint32_t cy;
-
-			space = canvas_color_space(canvas, &cx, &cy);
-			obs_canvas_release(canvas);
-		}
-	} else {
-		obs_source_t *source = acquire_source(clone->source_id, &clone->source_ref);
-		if (source) {
-			if (source != clone->self)
-				space = source_color_space(source);
-			obs_source_release(source);
-		}
-	}
-	pthread_mutex_unlock(&clone->mutex);
-
-	clone->querying_space = false;
-
+	/* Refreshed every tick, so nothing has to be resolved or locked here */
 	for (size_t i = 0; i < count; i++) {
-		if (preferred_spaces[i] == space)
-			return space;
+		if (preferred_spaces[i] == clone->space)
+			return clone->space;
 	}
 
-	return count ? preferred_spaces[0] : space;
+	return count ? preferred_spaces[0] : clone->space;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -512,55 +530,37 @@ static bool canvas_clone_audio_render(void *data, uint64_t *ts_out, struct obs_s
 				      uint32_t mixers, size_t channels, size_t sample_rate)
 {
 	struct canvas_clone *clone = data;
-	obs_source_t *target = NULL;
 
 	UNUSED_PARAMETER(sample_rate);
 
-	pthread_mutex_lock(&clone->mutex);
-	if (clone->audio_mode == AUDIO_TARGET)
-		target = acquire_program_source(clone);
-	else if (clone->audio_mode == AUDIO_SOURCE)
-		target = acquire_source(clone->audio_id, &clone->audio_ref);
-	pthread_mutex_unlock(&clone->mutex);
-
-	if (!target || target == clone->self) {
-		obs_source_release(target);
-		*ts_out = 0;
-		return false;
-	}
+	obs_source_t *target = os_atomic_load_bool(&clone->audio_loop) ? NULL : acquire_audio_target(clone);
 
 	/* The target composites its own mix once per audio tick; this reads the
 	 * result of that, which keeps transition fades and per-source volumes
-	 * intact. It requires the target to be live somewhere else in OBS. */
-	if (obs_source_audio_pending(target)) {
-		obs_source_release(target);
-		*ts_out = 0;
-		return false;
-	}
+	 * intact. A canvas or separately picked source has to be live somewhere
+	 * else in OBS for that mix to exist. */
+	uint64_t timestamp = 0;
+	if (target && !obs_source_audio_pending(target))
+		timestamp = obs_source_get_audio_timestamp(target);
 
-	const uint64_t timestamp = obs_source_get_audio_timestamp(target);
-	if (!timestamp) {
-		obs_source_release(target);
-		*ts_out = 0;
-		return false;
-	}
+	if (timestamp) {
+		struct obs_source_audio_mix target_audio;
+		obs_source_get_audio_mix(target, &target_audio);
 
-	struct obs_source_audio_mix target_audio;
-	obs_source_get_audio_mix(target, &target_audio);
+		for (size_t mix = 0; mix < MAX_AUDIO_MIXES; mix++) {
+			if ((mixers & (1 << mix)) == 0)
+				continue;
 
-	for (size_t mix = 0; mix < MAX_AUDIO_MIXES; mix++) {
-		if ((mixers & (1 << mix)) == 0)
-			continue;
-
-		for (size_t ch = 0; ch < channels; ch++)
-			memcpy(audio_output->output[mix].data[ch], target_audio.output[mix].data[ch],
-			       AUDIO_OUTPUT_FRAMES * sizeof(float));
+			for (size_t ch = 0; ch < channels; ch++)
+				memcpy(audio_output->output[mix].data[ch], target_audio.output[mix].data[ch],
+				       AUDIO_OUTPUT_FRAMES * sizeof(float));
+		}
 	}
 
 	obs_source_release(target);
 
 	*ts_out = timestamp;
-	return true;
+	return timestamp != 0;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -686,6 +686,7 @@ static bool target_type_modified(obs_properties_t *props, obs_property_t *proper
 
 	obs_property_set_visible(obs_properties_get(props, S_CANVAS), is_canvas);
 	obs_property_set_visible(obs_properties_get(props, S_SOURCE), !is_canvas);
+	obs_property_set_visible(obs_properties_get(props, S_RENDER_MODE), is_canvas);
 
 	store_canvas_name(settings);
 
@@ -755,6 +756,7 @@ static obs_properties_t *canvas_clone_properties(void *data)
 	prop = obs_properties_add_list(props, S_RENDER_MODE, obs_module_text("RenderMode"), OBS_COMBO_TYPE_LIST,
 				       OBS_COMBO_FORMAT_STRING);
 	obs_property_list_add_string(prop, obs_module_text("RenderMode.Output"), V_RENDER_OUTPUT);
+	obs_property_list_add_string(prop, obs_module_text("RenderMode.Direct"), V_RENDER_DIRECT);
 	obs_property_list_add_string(prop, obs_module_text("RenderMode.Live"), V_RENDER_LIVE);
 	obs_property_set_long_description(prop, obs_module_text("RenderMode.Description"));
 
@@ -813,7 +815,13 @@ static void canvas_clone_update(void *data, obs_data_t *settings)
 	pthread_mutex_lock(&clone->mutex);
 
 	clone->target_type = strcmp(target_type, V_TARGET_SOURCE) == 0 ? TARGET_SOURCE : TARGET_CANVAS;
-	clone->render_mode = strcmp(render_mode, V_RENDER_LIVE) == 0 ? RENDER_LIVE : RENDER_OUTPUT;
+
+	if (strcmp(render_mode, V_RENDER_LIVE) == 0)
+		clone->render_mode = RENDER_LIVE;
+	else if (strcmp(render_mode, V_RENDER_DIRECT) == 0)
+		clone->render_mode = RENDER_DIRECT;
+	else
+		clone->render_mode = RENDER_OUTPUT;
 
 	if (strcmp(audio_mode, V_AUDIO_TARGET) == 0)
 		clone->audio_mode = AUDIO_TARGET;
@@ -826,6 +834,7 @@ static void canvas_clone_update(void *data, obs_data_t *settings)
 		replace_string(&clone->canvas_id, canvas_id);
 		obs_weak_canvas_release(clone->canvas_ref);
 		clone->canvas_ref = NULL;
+		clone->canvas_retry = 0;
 	}
 
 	replace_string(&clone->canvas_name, canvas_name);
@@ -834,17 +843,22 @@ static void canvas_clone_update(void *data, obs_data_t *settings)
 		replace_string(&clone->source_id, source_id);
 		obs_weak_source_release(clone->source_ref);
 		clone->source_ref = NULL;
+		clone->source_retry = 0;
 	}
 
 	if (!clone->audio_id || strcmp(clone->audio_id, audio_id) != 0) {
 		replace_string(&clone->audio_id, audio_id);
 		obs_weak_source_release(clone->audio_ref);
 		clone->audio_ref = NULL;
+		clone->audio_retry = 0;
 	}
 
 	const bool audio_active = clone->audio_mode != AUDIO_OFF;
 
 	pthread_mutex_unlock(&clone->mutex);
+
+	/* Stays silent until the next tick has ruled out a feedback loop */
+	os_atomic_set_bool(&clone->audio_loop, true);
 
 	/* Only put an entry in the audio mixer when audio is actually cloned. */
 	obs_source_set_audio_active(clone->self, audio_active);
@@ -859,6 +873,7 @@ static void *canvas_clone_create(obs_data_t *settings, obs_source_t *source)
 	clone->self = source;
 	clone->texrender_format = GS_RGBA;
 	pthread_mutex_init(&clone->mutex, NULL);
+	pthread_mutex_init(&clone->child_mutex, NULL);
 
 	canvas_clone_update(clone, settings);
 
@@ -870,9 +885,10 @@ static void canvas_clone_destroy(void *data)
 	struct canvas_clone *clone = data;
 
 	obs_enter_graphics();
-	free_texrenders(clone);
+	free_texrender(clone);
 	obs_leave_graphics();
 
+	obs_weak_source_release(clone->child_ref);
 	obs_weak_canvas_release(clone->canvas_ref);
 	obs_weak_source_release(clone->source_ref);
 	obs_weak_source_release(clone->audio_ref);
@@ -882,6 +898,7 @@ static void canvas_clone_destroy(void *data)
 	bfree(clone->source_id);
 	bfree(clone->audio_id);
 
+	pthread_mutex_destroy(&clone->child_mutex);
 	pthread_mutex_destroy(&clone->mutex);
 	bfree(clone);
 }
@@ -908,5 +925,6 @@ struct obs_source_info canvas_clone_source_info = {
 	.video_tick = canvas_clone_video_tick,
 	.video_render = canvas_clone_video_render,
 	.video_get_color_space = canvas_clone_get_color_space,
+	.enum_active_sources = canvas_clone_enum_active_sources,
 	.audio_render = canvas_clone_audio_render,
 };
